@@ -31,7 +31,7 @@ from ecommerce_integrations.shopify.constants import (
 	ORDER_FINANCIAL_STATUS_FIELD,
 	ORDER_ID_FIELD,
 )
-from ecommerce_integrations.shopify.utils import create_shopify_log
+from ecommerce_integrations.shopify.utils import create_shopify_log, import_blocked, log_blocked
 
 DEFAULT_WINDOW_MINUTES = 60
 OVERLAP_SECONDS = 60  # re-read a minute of overlap so a boundary update is never missed
@@ -90,6 +90,10 @@ def apply_order(order, setting, window_start=None):
 		created = as_utc(order.get("created_at"))
 		if window_start and created and created < window_start:
 			return "old"
+		reason = import_blocked(order, EVENT_MAPPER["orders/create"])
+		if reason:
+			log_blocked(reason, method=EVENT_MAPPER["orders/create"], shopify_account=setting.name)
+			return "blocked"
 		log = create_shopify_log(
 			method=EVENT_MAPPER["orders/create"],
 			request_data=json.dumps(order, default=str),

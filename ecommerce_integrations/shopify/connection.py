@@ -15,7 +15,12 @@ from ecommerce_integrations.shopify.constants import (
 	ACCOUNT_DOCTYPE,
 	WEBHOOK_EVENTS,
 )
-from ecommerce_integrations.shopify.utils import create_shopify_log, get_user_shopify_account
+from ecommerce_integrations.shopify.utils import (
+	create_shopify_log,
+	get_user_shopify_account,
+	import_blocked,
+	log_blocked,
+)
 
 
 def _get_access_token(setting) -> str:
@@ -187,6 +192,10 @@ def store_request_data(**kwargs) -> None:
 
 
 def process_request(data, event, shopify_account=None):
+	reason = import_blocked(data, EVENT_MAPPER[event])
+	if reason:
+		log_blocked(reason, method=EVENT_MAPPER[event], shopify_account=shopify_account)
+		return
 	log = create_shopify_log(method=EVENT_MAPPER[event], request_data=data, shopify_account=shopify_account)
 	frappe.enqueue(
 		method=EVENT_MAPPER[event],

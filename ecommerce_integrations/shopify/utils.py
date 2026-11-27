@@ -97,6 +97,48 @@ def create_shopify_log(**kwargs):
 	return create_log(module_def=MODULE_NAME, **kwargs)
 
 
+# DSGVO import block (P4d-5 of the B2C hub): a hub that erased an order answers through this hook.
+# Looked up by name - this fork imports no hub (GPL boundary); without a hub nothing is blocked.
+IMPORT_BLOCK_HOOK = "sales_channel_import_blocked"
+
+
+def import_blocked(payload, method=None):
+	"""The reason a hub gives for blocking this order webhook payload, else None.
+
+	Asked before anything is logged or stored: an erased order must not come back with its
+	personal data in a log line (finding B12 of the DSGVO plan)."""
+	if not isinstance(payload, dict):
+		return None
+	key = ORDER_ID_KEY_BY_METHOD.get(method or "") if method else "id"
+	if not key:
+		return None
+	keys = [payload.get(key)]
+	if key == "id":
+		keys += [payload.get("name"), payload.get("order_number")]
+	keys = [cstr(k) for k in keys if k]
+	if not keys:
+		return None
+	email = payload.get("email") or payload.get("contact_email") or (payload.get("customer") or {}).get("email")
+	ordered_at = to_site_datetime(payload.get("created_at")) if key == "id" and payload.get("created_at") else None
+	for fn in frappe.get_hooks(IMPORT_BLOCK_HOOK) or []:
+		reason = frappe.get_attr(fn)("shopify", keys, email=email, ordered_at=ordered_at)
+		if reason:
+			return reason
+	return None
+
+
+def log_blocked(reason, method=None, shopify_account=None):
+	"""A skip line without the payload and without an error status (no heartbeat alarm)."""
+	return create_log(
+		module_def=MODULE_NAME,
+		status="Skipped",
+		message=reason,
+		method=method,
+		make_new=True,
+		shopify_account=shopify_account,
+	)
+
+
 def order_id_from_log(method, request_data):
 	"""The Shopify order id a log of an order webhook carries in its payload, else None.
 

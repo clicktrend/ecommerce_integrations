@@ -26,7 +26,7 @@ from frappe.utils import cstr, now_datetime
 from ecommerce_integrations.shopify.constants import ORDER_ID_FIELD
 from ecommerce_integrations.shopify.order import sync_sales_order
 from ecommerce_integrations.shopify.product import ShopifyProduct
-from ecommerce_integrations.shopify.utils import create_shopify_log
+from ecommerce_integrations.shopify.utils import create_shopify_log, import_blocked, log_blocked
 
 SYNC_METHOD = "ecommerce_integrations.shopify.order.sync_sales_order"
 
@@ -108,6 +108,12 @@ def _replay(directory, shopify_account, interval, limit, allow_product_fetch, fe
 
 		# Same log record the webhook path creates, so the replay is indistinguishable in
 		# the Ecommerce Integration Log - and its status is the verdict, not the return.
+		reason = import_blocked(payload, SYNC_METHOD)
+		if reason:
+			log_blocked(reason, method=SYNC_METHOD, shopify_account=account)
+			row.update(result="blocked (DSGVO)")
+			rows.append(row)
+			continue
 		log = create_shopify_log(method=SYNC_METHOD, request_data=payload, shopify_account=account, make_new=True)
 		frappe.flags.request_id = None
 		sync_sales_order(payload, request_id=log.name, shopify_account=account)
