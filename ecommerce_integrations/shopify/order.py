@@ -31,6 +31,8 @@ from ecommerce_integrations.shopify.product import create_items_if_not_exist, ge
 from ecommerce_integrations.shopify.utils import (
 	create_shopify_log,
 	get_user_shopify_account,
+	import_blocked,
+	log_blocked,
 	to_site_datetime,
 )
 from ecommerce_integrations.utils.price_list import get_dummy_price_list
@@ -59,6 +61,13 @@ def sync_sales_order(payload, request_id=None, shopify_account=None):
 		shopify_account = frappe.get_doc("Shopify Account", shopify_account)
 
 	shopify_account_name = shopify_account.name if shopify_account else None
+	reason = import_blocked(order, EVENT_MAPPER["orders/create"])
+	if reason:
+		# the run's log already holds the payload (replay, live pull, old orders): drop it
+		if request_id:
+			frappe.db.set_value("Ecommerce Integration Log", request_id, "request_data", None, update_modified=False)
+		create_shopify_log(status="Skipped", message=reason, shopify_account=shopify_account_name)
+		return
 	if frappe.db.get_value("Sales Order", filters={ORDER_ID_FIELD: cstr(order["id"])}):
 		create_shopify_log(status="Invalid", message="Sales order already exists, not synced", shopify_account=shopify_account_name)
 		return
@@ -606,6 +615,10 @@ def sync_old_orders():
 		with get_temp_session_context(shopify_setting):
 			orders = _fetch_old_orders(shopify_setting.old_orders_from, shopify_setting.old_orders_to)
 			for order in orders:
+				reason = import_blocked(order, EVENT_MAPPER["orders/create"])
+				if reason:
+					log_blocked(reason, method=EVENT_MAPPER["orders/create"], shopify_account=shopify_setting.name)
+					continue
 				log = create_shopify_log(
 					method=EVENT_MAPPER["orders/create"], request_data=json.dumps(order), make_new=True, shopify_account=shopify_setting.name
 				)
