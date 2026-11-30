@@ -27,7 +27,13 @@ from ecommerce_integrations.shopify.constants import (
 	# SETTING_DOCTYPE,
 )
 from ecommerce_integrations.shopify.customer import ShopifyCustomer, customer_display_name, order_billing_address
-from ecommerce_integrations.shopify.product import create_items_if_not_exist, get_item_code, hub_item_defaults
+from ecommerce_integrations.shopify.product import (
+	create_items_if_not_exist,
+	custom_line_item_code,
+	get_item_code,
+	hub_item_defaults,
+	is_custom_line,
+)
 from ecommerce_integrations.shopify.utils import (
 	create_shopify_log,
 	get_user_shopify_account,
@@ -145,6 +151,8 @@ def _missing_lines(order_items):
 	"""Lines of the shopify order whose item the site cannot resolve (see get_order_items)."""
 	missing = []
 	for shopify_item in order_items or []:
+		if is_custom_line(shopify_item):
+			continue
 		if not shopify_item.get("product_exists") or not get_item_code(shopify_item):
 			missing.append(shopify_item)
 
@@ -279,7 +287,8 @@ def get_order_items(order_items, setting, delivery_date, taxes_inclusive):
 	name_from_code = bool(hub_item_defaults(setting).get("item_name_from_code"))
 
 	for shopify_item in order_items:
-		if not shopify_item.get("product_exists"):
+		custom_line = is_custom_line(shopify_item)
+		if not custom_line and not shopify_item.get("product_exists"):
 			all_product_exists = False
 			product_not_exists.append(
 				{"title": shopify_item.get("title"), ORDER_ID_FIELD: shopify_item.get("id")}
@@ -287,7 +296,7 @@ def get_order_items(order_items, setting, delivery_date, taxes_inclusive):
 			continue
 
 		if all_product_exists:
-			item_code = get_item_code(shopify_item)
+			item_code = custom_line_item_code(setting) if custom_line else get_item_code(shopify_item)
 			if not item_code:
 				# The variant is unknown here (deleted or renamed in the shop since the order,
 				# never synced): without this guard the line went through as an order without
@@ -309,7 +318,10 @@ def get_order_items(order_items, setting, delivery_date, taxes_inclusive):
 					"item_code": item_code,
 					# Shopify line item names carry the full SEO title and blow past Frappe's 140
 					# character limit, which aborts the order import (see _item_name in product.py).
-					"item_name": item_code if name_from_code else cstr(shopify_item.get("name")).strip()[:140],
+					# A custom line has no article code worth showing: its title says what it is.
+					"item_name": item_code
+					if name_from_code and not custom_line
+					else cstr(shopify_item.get("name") or shopify_item.get("title")).strip()[:140],
 					"rate": _get_item_price(shopify_item, taxes_inclusive),
 					"delivery_date": delivery_date,
 					"qty": shopify_item.get("quantity"),
@@ -388,7 +400,7 @@ def get_order_taxes(shopify_order, setting, items):
 	line_items = shopify_order.get("line_items")
 
 	for line_item in line_items:
-		item_code = get_item_code(line_item)
+		item_code = custom_line_item_code(setting) if is_custom_line(line_item) else get_item_code(line_item)
 		for tax in line_item.get("tax_lines"):
 			taxes.append(
 				{
