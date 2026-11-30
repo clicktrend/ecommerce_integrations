@@ -82,6 +82,9 @@ after_migrate = "ecommerce_integrations.shopify.doctype.shopify_account.shopify_
 # shop. Hook names only - nothing here imports that app, and without it both entries are inert.
 sales_channel_integrations = {"Shopify Account": {"channel_type": "Webshop"}}
 sales_channel_order_shipped = ["ecommerce_integrations.shopify.fulfillment_push.on_shipped"]
+# Read-only search for a privacy request: which orders does each shop hold for an e-mail address
+# (DSGVO register of the B2C app; shopify/privacy_locate.py).
+sales_channel_privacy_locate = ["ecommerce_integrations.shopify.privacy_locate.locate"]
 
 
 before_uninstall = "ecommerce_integrations.uninstall.before_uninstall"
