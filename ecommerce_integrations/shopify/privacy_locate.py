@@ -25,17 +25,17 @@ MAX_PAGES = 4  # 1000 orders per address is far beyond any real customer; more i
 
 ORDERS_QUERY = """
 query PrivacyOrders($q: String!, $after: String) {
-  orders(first: %d, query: $q, after: $after) {
+  orders(first: PAGE_SIZE, query: $q, after: $after) {
     edges { node { name customer { legacyResourceId } } }
     pageInfo { hasNextPage endCursor }
   }
 }
-""" % PAGE
+""".replace("PAGE_SIZE", str(PAGE))
 
 SCOPES_QUERY = "{ currentAppInstallation { accessScopes { handle } } }"
 
 NOTE_LIMITED = "Zugang ohne read_all_orders: nur Bestellungen der letzten 60 Tage durchsucht"
-NOTE_TRUNCATED = "mehr als %d Bestellungen, Rest im Shopify-Admin prüfen" % (PAGE * MAX_PAGES)
+NOTE_TRUNCATED = f"mehr als {PAGE * MAX_PAGES} Bestellungen, Rest im Shopify-Admin prüfen"
 
 
 def search_term(email):
@@ -83,7 +83,14 @@ def locate(emails):
 
 
 def locate_in_account(setting, emails, execute=None):
-	answer = {"system": SYSTEM, "account": setting.name, "orders": [], "customers": [], "error": None, "note": None}
+	answer = {
+		"system": SYSTEM,
+		"account": setting.name,
+		"orders": [],
+		"customers": [],
+		"error": None,
+		"note": None,
+	}
 	try:
 		if execute is None:
 			import json
@@ -97,6 +104,9 @@ def locate_in_account(setting, emails, execute=None):
 				return _collect(answer, emails, lambda q, v=None: json.loads(client.execute(q, variables=v)))
 		return _collect(answer, emails, execute)
 	except Exception as exc:
+		# a frappe.throw on the way (missing token) must not pop up over the register's plan
+		if hasattr(frappe, "clear_last_message"):
+			frappe.clear_last_message()
 		answer["error"] = error_status(exc)
 		return answer
 
@@ -105,7 +115,8 @@ def _collect(answer, emails, execute):
 	scopes = execute(SCOPES_QUERY)
 	handles = {
 		s.get("handle")
-		for s in (((scopes or {}).get("data") or {}).get("currentAppInstallation") or {}).get("accessScopes") or []
+		for s in (((scopes or {}).get("data") or {}).get("currentAppInstallation") or {}).get("accessScopes")
+		or []
 	}
 	notes = []
 	if handles and "read_all_orders" not in handles:

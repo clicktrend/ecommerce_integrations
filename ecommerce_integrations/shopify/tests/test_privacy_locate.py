@@ -68,7 +68,9 @@ class TestPrivacyLocate(unittest.TestCase):
 		self.assertEqual(shop.calls[2][1]["after"], "c1")
 
 	def test_without_read_all_orders_the_answer_says_so(self):
-		answer = pl.locate_in_account(account(), [EMAIL], execute=FakeShop([orders_page([])], handles=("read_orders",)))
+		answer = pl.locate_in_account(
+			account(), [EMAIL], execute=FakeShop([orders_page([])], handles=("read_orders",))
+		)
 		self.assertEqual(answer["note"], pl.NOTE_LIMITED)
 
 	def test_http_error_gives_the_status_only(self):
@@ -79,7 +81,9 @@ class TestPrivacyLocate(unittest.TestCase):
 
 	def test_graphql_error_stops_the_account(self):
 		answer = pl.locate_in_account(
-			account(), [EMAIL], execute=FakeShop([{"errors": [{"message": "Access denied for orders field."}]}])
+			account(),
+			[EMAIL],
+			execute=FakeShop([{"errors": [{"message": "Access denied for orders field."}]}]),
 		)
 		self.assertTrue(answer["error"].startswith("GraphQL: Access denied"))
 		self.assertEqual(answer["orders"], [])
