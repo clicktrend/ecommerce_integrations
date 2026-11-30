@@ -24,6 +24,12 @@ HUB_RESOLVER_HOOK = "sales_channel_item_resolver"
 HUB_DEFAULTS_HOOK = "sales_channel_item_defaults"
 HUB_RECORD_HOOK = "sales_channel_item_record"
 POLICY_REJECT = "reject"
+# A custom line item (draft orders: a free line with only title and price, no product behind it)
+# lands on one service item. The hub may name its own (key CUSTOM_LINE_ITEM_KEY of the item
+# defaults); otherwise the fork creates CUSTOM_LINE_ITEM on first use. The line keeps its title,
+# price, quantity and properties - a personalization surcharge carries the engraving data there.
+CUSTOM_LINE_ITEM = "SHOPIFY-CUSTOM-LINE"
+CUSTOM_LINE_ITEM_KEY = "custom_line_item"
 
 
 def _hub_call(hook, *args, **kwargs):
@@ -459,6 +465,11 @@ def create_items_if_not_exist(order, company, setting=None):
 	hit the channel's policy decides - reject the order loudly, or create the item as a fallback
 	(flagged) and record the key. Without the hub app nothing changes."""
 	for item in order.get("line_items", []):
+		if is_custom_line(item):
+			# No product to fetch: Product.find(None) answered 400 and failed the whole order
+			# (two draft orders on 2026-11-22, 68 failed runs).
+			custom_line_item_code(setting)
+			continue
 		product_id = item["product_id"]
 		variant_id = item.get("variant_id")
 		sku = item.get("sku")
@@ -481,6 +492,40 @@ def create_items_if_not_exist(order, company, setting=None):
 		created = ecommerce_item.get_erpnext_item_code(MODULE_NAME, str(product_id), variant_id=cstr(variant_id) or None)
 		if created:
 			record_hub_item(product.setting, created, sku, product_id=product_id, variant_id=variant_id)
+
+
+def is_custom_line(shopify_item) -> bool:
+	"""A line without a product behind it (custom line item of a draft order): no product, no
+	variant, no SKU. A line whose product was deleted in the shop also loses product_id and
+	variant_id but keeps its SKU - that one must still fail the order loudly (see get_order_items),
+	not slip onto the service item."""
+	return not (shopify_item.get("product_id") or shopify_item.get("variant_id") or cstr(shopify_item.get("sku")).strip())
+
+
+def custom_line_item_code(setting=None) -> str:
+	"""Service item for custom line items: the hub's own when it names an existing item, else
+	CUSTOM_LINE_ITEM, created once as a non-stock sales item without a supplier (so no dropship
+	purchase order is made for it)."""
+	hub_item = hub_item_defaults(setting).get(CUSTOM_LINE_ITEM_KEY)
+	if hub_item and frappe.db.exists("Item", hub_item):
+		return hub_item
+	if not frappe.db.exists("Item", CUSTOM_LINE_ITEM):
+		item = frappe.get_doc(
+			{
+				"doctype": "Item",
+				"item_code": CUSTOM_LINE_ITEM,
+				"item_name": "Shopify Freie Position",
+				"description": "Freie Position eines Shopify-Auftrags (Entwurfsauftrag) ohne Produkt dahinter.",
+				"item_group": get_root_of("Item Group"),
+				"stock_uom": _("Nos"),
+				"is_stock_item": 0,
+				"is_sales_item": 1,
+				"delivered_by_supplier": 0,
+			}
+		)
+		item.flags.from_integration = True
+		item.insert(ignore_permissions=True, ignore_mandatory=True)
+	return CUSTOM_LINE_ITEM
 
 
 def get_item_code(shopify_item):
