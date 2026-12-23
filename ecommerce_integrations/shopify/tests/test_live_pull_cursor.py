@@ -45,6 +45,7 @@ class TestLivePullCursor(unittest.TestCase):
 			mock.patch.object(live_pull.frappe.db, "set_default", side_effect=self.defaults.__setitem__),
 			mock.patch.object(live_pull.frappe.db, "commit"),
 			mock.patch.object(live_pull, "apply_order", return_value="unchanged"),
+			mock.patch.object(live_pull, "retry_refunds"),
 			mock.patch.object(connection, "get_temp_session_context", side_effect=lambda _s: contextlib.nullcontext()),
 			mock.patch.object(shopify.Order, "find", side_effect=self._find, create=True),
 			mock.patch.object(shopify.collection, "PaginatedIterator", side_effect=lambda first: [first]),

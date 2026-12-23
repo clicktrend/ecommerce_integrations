@@ -2,7 +2,7 @@
 
 Webhooks cannot reach the dev bench, so this reads the shop with the account's token instead:
 orders updated since the last cursor are fetched; unknown ones go through the same
-sync_sales_order() the webhook would call, known ones get the payment status and a
+sync_sales_order() the webhook would call, known ones get their refunds, the payment status and a
 cancellation applied. It never saves the Shopify Account document - saving with
 `enable_shopify = 1` registers webhooks that would point at the dev host (README §1).
 
@@ -22,7 +22,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import frappe
-from frappe.utils import cstr, get_datetime
+from frappe.utils import add_to_date, cstr, get_datetime, now_datetime
 
 from ecommerce_integrations.shopify import events
 from ecommerce_integrations.shopify.constants import (
@@ -31,10 +31,15 @@ from ecommerce_integrations.shopify.constants import (
 	ORDER_FINANCIAL_STATUS_FIELD,
 	ORDER_ID_FIELD,
 )
+from ecommerce_integrations.shopify.refund import process_refund
 from ecommerce_integrations.shopify.utils import create_shopify_log, import_blocked, log_blocked
 
 DEFAULT_WINDOW_MINUTES = 60
 OVERLAP_SECONDS = 60  # re-read a minute of overlap so a boundary update is never missed
+
+LOG_DOCTYPE = "Ecommerce Integration Log"
+REFUND_METHOD = EVENT_MAPPER["refunds/create"]
+REFUND_RETRY_DAYS = 30
 
 
 def cursor_key(account_name):
@@ -73,6 +78,73 @@ def enabled_accounts():
 	return frappe.get_all(ACCOUNT_DOCTYPE, filters={"enable_shopify": 1}, pluck="name", order_by="name")
 
 
+def logged_refunds(order_id, sales_order=None):
+	"""Ids of the order's refunds that have a log already - whether the webhook or a pull wrote it.
+	Without a sales order (its import failed) the logs are not linked yet and only the payload names it."""
+	filters = {"method": REFUND_METHOD}
+	if sales_order:
+		filters["sales_order"] = sales_order
+	else:
+		filters["request_data"] = ["like", f"%{order_id}%"]
+	payloads = frappe.get_all(LOG_DOCTYPE, filters=filters, pluck="request_data")
+	return {cstr(json.loads(payload).get("id")) for payload in payloads if payload}
+
+
+def apply_refunds(order, setting):
+	"""Hand every refund of the order not seen before to process_refund(), what the webhook would call.
+	Its log is the memory: one row per refund, and a failed one is left to retry_refunds(). Returns how
+	many were handed over."""
+	refunds = order.get("refunds") or []
+	if not refunds:
+		return 0
+	order_id = cstr(order.get("id"))
+	sales_order = frappe.db.get_value("Sales Order", {ORDER_ID_FIELD: order_id}, ["name", "docstatus"], as_dict=True)
+	if sales_order and sales_order.docstatus != 1:
+		return 0  # cancelled: the cancellation is the whole story
+	known = logged_refunds(order_id, sales_order and sales_order.name)
+	handed_over = 0
+	for refund in refunds:
+		refund = {**refund, "order_id": order_id}
+		if cstr(refund.get("id")) in known or import_blocked(refund, REFUND_METHOD):
+			continue
+		log = create_shopify_log(
+			method=REFUND_METHOD,
+			request_data=json.dumps(refund, default=str),
+			make_new=True,
+			shopify_account=setting.name,
+		)
+		process_refund(refund, request_id=log.name, shopify_account=setting)
+		handed_over += 1
+	return handed_over
+
+
+def retry_refunds(setting):
+	"""Run the account's unfinished refunds again, each on its own log row. The cursor has moved past
+	their orders, so nothing else would bring them back. Waits for a missing sales order, and leaves
+	a queued row alone for an hour - a webhook worker may be on it."""
+	logs = frappe.get_all(
+		LOG_DOCTYPE,
+		filters={
+			"method": REFUND_METHOD,
+			"status": ["in", ["Error", "Invalid", "Queued"]],
+			"creation": [">", add_to_date(now_datetime(), days=-REFUND_RETRY_DAYS)],
+			"shopify_account": setting.name or ["is", "not set"],
+		},
+		fields=["name", "status", "modified", "request_data"],
+		order_by="creation asc",
+	)
+	for log in logs:
+		if not log.request_data:
+			continue
+		if log.status == "Queued" and log.modified > add_to_date(now_datetime(), hours=-1):
+			continue
+		refund = json.loads(log.request_data)
+		if not frappe.db.exists("Sales Order", {ORDER_ID_FIELD: cstr(refund.get("order_id")), "docstatus": 1}):
+			continue
+		frappe.db.set_value(LOG_DOCTYPE, log.name, "traceback", None, update_modified=False)
+		process_refund(refund, request_id=log.name, shopify_account=setting)
+
+
 def apply_order(order, setting, window_start=None):
 	"""One shop order: sync it, or apply what changed on the known sales order. Orders created
 	before the parity window only count as `old`: an update (fulfilment, payout) on an order
@@ -101,6 +173,7 @@ def apply_order(order, setting, window_start=None):
 			shopify_account=setting.name,
 		)
 		sync_sales_order(order, request_id=log.name, shopify_account=setting)
+		apply_refunds(order, setting)
 		return "created"
 
 	if existing.docstatus != 1:
@@ -114,7 +187,11 @@ def apply_order(order, setting, window_start=None):
 			shopify_account=setting.name,
 		)
 		cancel_order(order, request_id=log.name, shopify_account=setting)
+		apply_refunds(order, setting)  # only if the sales order is still open, i.e. already invoiced
 		return "cancelled"
+
+	# Before the payment status: that event makes listeners check whether the order may go on.
+	refunds = apply_refunds(order, setting)
 
 	status = order.get("financial_status")
 	if status and status != existing.shopify_financial_status:
@@ -122,7 +199,7 @@ def apply_order(order, setting, window_start=None):
 		events.emit(events.FINANCIAL_STATUS_CHANGED, existing.name, order, setting)
 		return "payment"
 
-	return "unchanged"
+	return "refund" if refunds else "unchanged"
 
 
 def pull(account=None, minutes=None, dry_run=False):
@@ -170,6 +247,12 @@ def pull_account(account, minutes=None, dry_run=False):
 	newest = max(stored, since) if stored else since
 	since = since - timedelta(seconds=OVERLAP_SECONDS)
 	since_iso = since.isoformat()
+
+	if not dry_run:
+		try:
+			retry_refunds(setting)
+		except Exception:
+			frappe.log_error(title=f"B2C live pull refunds {account}", message=frappe.get_traceback())
 
 	counts = {}
 	with get_temp_session_context(setting):

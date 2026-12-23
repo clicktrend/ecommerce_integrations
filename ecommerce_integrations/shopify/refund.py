@@ -1,5 +1,5 @@
-"""``refunds/create`` webhook: resolve the sales order and hand the refund to whoever listens
-(shopify.events). What a refund means for the books - a credit note, a parked order - is not the
+"""A refund from the ``refunds/create`` webhook or the live pull: resolve the sales order and hand the
+refund to whoever listens (shopify.events). What a refund means for the books - a credit note, a parked order - is not the
 connector's business; the B2C app books it through the ``refund_created`` event.
 """
 

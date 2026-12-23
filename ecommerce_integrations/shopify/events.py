@@ -11,7 +11,8 @@ Events:
 - ``order_created``: the sales order was created and submitted (payload: the shop order).
 - ``financial_status_changed``: the connector wrote a new ``shopify_financial_status`` on the
   sales order (payload: the shop order; ``financial_status`` holds the new value).
-- ``refund_created``: a ``refunds/create`` webhook for a submitted sales order (payload: the refund).
+- ``refund_created``: a refund of a submitted sales order, from the ``refunds/create`` webhook or the
+  live pull (payload: the refund). Once per refund, but a failed handler sees it again.
 """
 
 import frappe
