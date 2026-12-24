@@ -169,8 +169,9 @@ def create_sales_order(shopify_order, setting, company=None):
 
 	if not so:
 		delivery_date = _delivery_date(shopify_order.get("created_at"))
+		priced_order = _gross_priced(shopify_order, setting)
 		items = get_order_items(
-			shopify_order.get("line_items"),
+			priced_order.get("line_items"),
 			setting,
 			delivery_date,
 			taxes_inclusive=shopify_order.get("taxes_included"),
@@ -191,7 +192,7 @@ def create_sales_order(shopify_order, setting, company=None):
 			# written at this point - the order looked imported without any sales order.
 			frappe.throw(message)
 
-		taxes = get_order_taxes(shopify_order, setting, items)
+		taxes = get_order_taxes(priced_order, setting, items)
 		so = frappe.get_doc(
 			{
 				"doctype": "Sales Order",
@@ -228,7 +229,8 @@ def create_sales_order(shopify_order, setting, company=None):
 		# Shopify Mit-Gravur sends no tax lines (0 % on every order, prices gross). Pinning the dummy
 		# tax category then blocks every template and the invoice carries no VAT at all - decision 1
 		# of the accounting concept says the gross template of the company must apply instead.
-		# With tax lines from the shop, they stay authoritative and the category keeps templates away.
+		# With tax lines from the shop, they stay authoritative and the category keeps templates away -
+		# unless the prices are gross and the site has a gross template (see _gross_priced).
 		if taxes:
 			so.tax_category = get_dummy_tax_category()
 		else:
@@ -255,6 +257,36 @@ def create_sales_order(shopify_order, setting, company=None):
 		so = frappe.get_doc("Sales Order", so)
 
 	return so
+
+
+def _gross_priced(shopify_order, setting):
+	"""The order with its tax lines removed when the site can take the tax out of the gross price itself.
+
+	Taking the shop's tax out of every unit price breaks on small prices: 600 x 0.01 with 0.96 tax
+	is 0.0084 a piece, stored as 0.01, and the order ends up 0.96 above what the customer paid. A
+	template whose rows are all included in the price needs no net unit price. Shipping has to be an
+	item then - as a tax row it would sit next to a template that never sees it.
+	"""
+	if not shopify_order.get("taxes_included"):
+		return shopify_order
+	if not (cint(setting.get("add_shipping_as_item")) and setting.get("shipping_item")):
+		return shopify_order
+
+	from ecommerce_integrations.shopify import taxes as shop_taxes
+
+	country = (shopify_order.get("shipping_address") or {}).get("country")
+	rows = shop_taxes.rows_of(shop_taxes.template_for(setting.get("company"), country))
+	if not rows or not all(row["included_in_print_rate"] for row in rows):
+		return shopify_order
+
+	def without_tax(lines):
+		return [{**line, "tax_lines": []} for line in lines or []]
+
+	return {
+		**shopify_order,
+		"line_items": without_tax(shopify_order.get("line_items")),
+		"shipping_lines": without_tax(shopify_order.get("shipping_lines")),
+	}
 
 
 def _order_address(shopify_order, address_type):
