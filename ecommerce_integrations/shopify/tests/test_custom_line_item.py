@@ -127,3 +127,17 @@ class TestServiceItem(unittest.TestCase):
 			"Item", CUSTOM_LINE_ITEM, ["is_stock_item", "is_sales_item", "delivered_by_supplier"], as_dict=True
 		)
 		self.assertEqual((item.is_stock_item, item.is_sales_item, item.delivered_by_supplier), (0, 1, 0))
+
+	def test_fallback_item_takes_the_site_uom_under_german(self):
+		# _("Nos") used to become "Stk" under German - a UOM B2C prod does not have (2026-12-01)
+		frappe.db.delete("Item", {"name": CUSTOM_LINE_ITEM})
+		previous = frappe.local.lang
+		frappe.local.lang = "de"
+		try:
+			with patch.object(product_module, "hub_item_defaults", return_value={}):
+				product_module.custom_line_item_code(_setting())
+		finally:
+			frappe.local.lang = previous
+		expected = frappe.db.get_single_value("Stock Settings", "stock_uom") or "Nos"
+		self.assertEqual(frappe.db.get_value("Item", CUSTOM_LINE_ITEM, "stock_uom"), expected)
+		self.assertNotEqual(expected, "Stk")

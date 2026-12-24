@@ -215,7 +215,7 @@ class ShopifyProduct:
 			"item_group": self._get_item_group(product_dict.get("product_type"), defaults.get("item_group")),
 			"has_variants": has_variant,
 			"attributes": attributes or [],
-			"stock_uom": product_dict.get("uom") or _("Nos"),
+			"stock_uom": product_dict.get("uom") or default_uom(),
 			"sku": product_dict.get("sku") or _get_sku(product_dict),
 			"default_warehouse": warehouse,
 			"image": _get_item_image(product_dict),
@@ -267,7 +267,7 @@ class ShopifyProduct:
 					"title": _item_name(product_dict.get("title", ""), variant.get("title")),
 					"product_type": product_dict.get("product_type"),
 					"sku": variant.get("sku"),
-					"uom": template_item.stock_uom or _("Nos"),
+					"uom": template_item.stock_uom or default_uom(),
 					"item_price": variant.get("price"),
 					"weight_unit": variant.get("weight_unit"),
 					"weight": variant.get("weight"),
@@ -494,6 +494,13 @@ def create_items_if_not_exist(order, company, setting=None):
 			record_hub_item(product.setting, created, sku, product_id=product_id, variant_id=variant_id)
 
 
+def default_uom() -> str:
+	"""The unit for items the connector creates: the site's default stock UOM, else "Nos". A UOM is a
+	record, not a label - _("Nos") turned into "Stk" under German and named a UOM the site does not
+	have (B2C prod, 2026-12-01: only "Nos" and "Unit" exist)."""
+	return frappe.db.get_single_value("Stock Settings", "stock_uom") or "Nos"
+
+
 def is_custom_line(shopify_item) -> bool:
 	"""A line without a product behind it (custom line item of a draft order): no product, no
 	variant, no SKU. A line whose product was deleted in the shop also loses product_id and
@@ -517,7 +524,7 @@ def custom_line_item_code(setting=None) -> str:
 				"item_name": "Shopify Freie Position",
 				"description": "Freie Position eines Shopify-Auftrags (Entwurfsauftrag) ohne Produkt dahinter.",
 				"item_group": get_root_of("Item Group"),
-				"stock_uom": _("Nos"),
+				"stock_uom": default_uom(),
 				"is_stock_item": 0,
 				"is_sales_item": 1,
 				"delivered_by_supplier": 0,
