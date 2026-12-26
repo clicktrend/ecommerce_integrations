@@ -267,8 +267,9 @@ def _gross_priced(shopify_order, setting):
 	template whose rows are all included in the price needs no net unit price. Shipping has to be an
 	item then - as a tax row it would sit next to a template that never sees it.
 
-	Only when the shop charged the template's own rate: an order without VAT (export, a buyer with a VAT id)
-	or with the rate of another country keeps the tax the customer really paid.
+	Only when the shop charged the rate this site would take out (see taxes.rate_for): an order without
+	VAT (export, a buyer with a VAT id) or with the rate of another country keeps the tax the customer
+	really paid.
 	"""
 	if not shopify_order.get("taxes_included"):
 		return shopify_order
@@ -282,10 +283,16 @@ def _gross_priced(shopify_order, setting):
 	if not rows or not all(row["included_in_print_rate"] for row in rows):
 		return shopify_order
 
-	rate = sum(flt(row["rate"]) for row in rows)
-	lines = [*(shopify_order.get("line_items") or []), *(shopify_order.get("shipping_lines") or [])]
-	if any(abs(_tax_rate(line) - rate) > 0.01 for line in lines if line.get("tax_lines")):
-		return shopify_order
+	for line in shopify_order.get("line_items") or []:
+		if line.get("tax_lines"):
+			item = custom_line_item_code(setting) if is_custom_line(line) else get_item_code(line)
+			if item and abs(_tax_rate(line) - shop_taxes.rate_for(rows, item, setting.get("company"))) > 0.01:
+				return shopify_order
+	for line in shopify_order.get("shipping_lines") or []:
+		if line.get("tax_lines"):
+			rate = shop_taxes.rate_for(rows, setting.get("shipping_item"), setting.get("company"))
+			if abs(_tax_rate(line) - rate) > 0.01:
+				return shopify_order
 
 	def without_tax(lines):
 		return [{**line, "tax_lines": []} for line in lines or []]

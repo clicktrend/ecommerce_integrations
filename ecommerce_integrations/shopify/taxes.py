@@ -12,7 +12,7 @@ here in the connector so it does not depend on any other app being installed.
 """
 
 import frappe
-from frappe.utils import getdate, nowdate
+from frappe.utils import flt, getdate, nowdate
 
 DUMMY_TAX_CATEGORY = "Ecommerce Integrations - Ignore"
 
@@ -67,3 +67,22 @@ def rows_of(template):
 		 "cost_center": row.cost_center}
 		for row in doc.taxes
 	]
+
+
+def rate_for(rows, item_code, company):
+	"""Percent ERPNext takes out of a gross price of this item under the template rows.
+
+	A template row may carry 0 % and leave the rate to the item's own Item Tax Template (the German
+	charts of accounts do), so the row alone does not tell the rate."""
+	from erpnext.stock.get_item_details import get_item_tax_template
+
+	template = get_item_tax_template(
+		frappe._dict(item_code=item_code, company=company, transaction_date=nowdate(), tax_category=None)
+	)
+	own = {}
+	if template:
+		own = {
+			tax.tax_type: 0 if tax.get("not_applicable") else flt(tax.tax_rate)
+			for tax in frappe.get_cached_doc("Item Tax Template", template).taxes
+		}
+	return sum(own.get(row["account_head"], flt(row["rate"])) for row in rows)

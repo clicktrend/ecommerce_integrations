@@ -36,10 +36,14 @@ def _setting(**extra):
 
 
 class TestGrossPrices(TestCase):
-	def priced(self, order, setting, rows):
+	def priced(self, order, setting, rows, item_rates=None):
+		"""item_rates: the Item Tax Template of every item, account -> percent."""
+		template = frappe._dict(taxes=[frappe._dict(tax_type=k, tax_rate=v) for k, v in (item_rates or {}).items()])
 		with patch("ecommerce_integrations.shopify.taxes.template_for", return_value="T"), patch(
 			"ecommerce_integrations.shopify.taxes.rows_of", return_value=rows
-		):
+		), patch.object(order_module, "get_item_code", return_value="X"), patch(
+			"erpnext.stock.get_item_details.get_item_tax_template", return_value="I" if item_rates else None
+		), patch("ecommerce_integrations.shopify.taxes.frappe.get_cached_doc", return_value=template):
 			return order_module._gross_priced(order, setting)
 
 	def test_total_is_what_the_customer_paid(self):
@@ -65,6 +69,22 @@ class TestGrossPrices(TestCase):
 			order = _order()
 			order["line_items"][0]["tax_lines"] = [{"title": "VAT", "rate": rate, "price": "1.00"}]
 			self.assertIs(self.priced(order, _setting(), GROSS), order)
+
+	def test_the_rate_may_sit_on_the_item_and_not_in_the_template(self):
+		rows = [{**GROSS[0], "rate": 0}, {**GROSS[0], "account_head": "VAT 7", "rate": 0}]
+		order = _order()
+		self.assertEqual(
+			self.priced(order, _setting(), rows, {"VAT": 19, "VAT 7": 0})["line_items"][0]["tax_lines"], []
+		)
+		self.assertIs(self.priced(order, _setting(), rows, {"VAT": 0, "VAT 7": 7}), order)
+		self.assertIs(self.priced(order, _setting(), rows), order)
+
+	def test_a_template_with_its_own_rate_wins_where_the_item_does_not_know_the_account(self):
+		order = _order(shipping_lines=[])
+		for line in order["line_items"]:
+			line["tax_lines"] = [{"title": "VAT", "rate": 0.2, "price": "1.00"}]
+		rows = [{**GROSS[0], "account_head": "VAT abroad", "rate": 20}]
+		self.assertEqual(self.priced(order, _setting(), rows, {"VAT": 19})["line_items"][0]["tax_lines"], [])
 
 	def test_a_line_the_shop_did_not_tax_does_not_count(self):
 		order = _order()
