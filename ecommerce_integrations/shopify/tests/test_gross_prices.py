@@ -60,6 +60,17 @@ class TestGrossPrices(TestCase):
 		self.priced(order, _setting(), GROSS)
 		self.assertTrue(order["line_items"][0]["tax_lines"])
 
+	def test_another_rate_than_the_templates_stays_what_the_shop_charged(self):
+		for rate in (0, 0.2, 0.07):
+			order = _order()
+			order["line_items"][0]["tax_lines"] = [{"title": "VAT", "rate": rate, "price": "1.00"}]
+			self.assertIs(self.priced(order, _setting(), GROSS), order)
+
+	def test_a_line_the_shop_did_not_tax_does_not_count(self):
+		order = _order()
+		order["shipping_lines"][0]["tax_lines"] = []
+		self.assertEqual(self.priced(order, _setting(), GROSS)["line_items"][0]["tax_lines"], [])
+
 	def test_shop_tax_lines_stay_otherwise(self):
 		for order, setting, rows in (
 			(_order(taxes_included=False), _setting(), GROSS),

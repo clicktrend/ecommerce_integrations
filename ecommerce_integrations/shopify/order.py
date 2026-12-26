@@ -266,6 +266,9 @@ def _gross_priced(shopify_order, setting):
 	is 0.0084 a piece, stored as 0.01, and the order ends up 0.96 above what the customer paid. A
 	template whose rows are all included in the price needs no net unit price. Shipping has to be an
 	item then - as a tax row it would sit next to a template that never sees it.
+
+	Only when the shop charged the template's own rate: an order without VAT (export, a buyer with a VAT id)
+	or with the rate of another country keeps the tax the customer really paid.
 	"""
 	if not shopify_order.get("taxes_included"):
 		return shopify_order
@@ -279,6 +282,11 @@ def _gross_priced(shopify_order, setting):
 	if not rows or not all(row["included_in_print_rate"] for row in rows):
 		return shopify_order
 
+	rate = sum(flt(row["rate"]) for row in rows)
+	lines = [*(shopify_order.get("line_items") or []), *(shopify_order.get("shipping_lines") or [])]
+	if any(abs(_tax_rate(line) - rate) > 0.01 for line in lines if line.get("tax_lines")):
+		return shopify_order
+
 	def without_tax(lines):
 		return [{**line, "tax_lines": []} for line in lines or []]
 
@@ -287,6 +295,11 @@ def _gross_priced(shopify_order, setting):
 		"line_items": without_tax(shopify_order.get("line_items")),
 		"shipping_lines": without_tax(shopify_order.get("shipping_lines")),
 	}
+
+
+def _tax_rate(line):
+	"""Percent; several tax lines on one line (state and county) add up."""
+	return sum(flt(tax.get("rate")) for tax in line["tax_lines"]) * 100
 
 
 def _order_address(shopify_order, address_type):
