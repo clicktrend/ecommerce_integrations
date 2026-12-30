@@ -167,6 +167,8 @@ scheduler_events = {
 		"ecommerce_integrations.amazon.doctype.amazon_sp_api_settings.amazon_sp_api_settings.schedule_get_order_details",
 	],
 	"hourly_long": [
+		# Shipments the shop did not take get another try for a week
+		"ecommerce_integrations.shopify.fulfillment_push.retry_failed",
 		"ecommerce_integrations.zenoti.doctype.zenoti_settings.zenoti_settings.sync_invoices",
 		"ecommerce_integrations.unicommerce.product.upload_new_items",
 		"ecommerce_integrations.unicommerce.status_updater.update_sales_order_status",
