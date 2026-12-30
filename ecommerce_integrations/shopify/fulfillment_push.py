@@ -80,6 +80,12 @@ def open_fulfillment_orders(fulfillment_orders):
 	return result
 
 
+def unfinished_statuses(fulfillment_orders):
+	"""The statuses of the fulfillment orders that are neither closed nor cancelled (e.g. on hold)."""
+	statuses = {(fo.get("status") or "unknown").lower() for fo in fulfillment_orders}
+	return sorted(statuses - {"closed", "cancelled"})
+
+
 def fulfillment_payload(fulfillment_orders, tracking_number=None, carrier=None, notify_customer=True):
 	"""The FulfillmentV2 body for the open fulfillment orders, or None when nothing is left to ship."""
 	lines = open_fulfillment_orders(fulfillment_orders)
@@ -147,6 +153,10 @@ def push_fulfillment(so, tracking_number=None, carrier=None):
 				fulfillment_orders, tracking_number, carrier, notify_customer=notifies_customer(account)
 			)
 			if payload is None:
+				if waiting := unfinished_statuses(fulfillment_orders):
+					raise frappe.ValidationError(
+						f"Die Fulfillment Orders im Shop nehmen gerade kein Fulfillment an (Status: {', '.join(waiting)})"
+					)
 				_note(so, "Shopify-Fulfillment: im Shop ist nichts mehr offen (bereits erfüllt)")
 				so.db_set(FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False)
 				return None

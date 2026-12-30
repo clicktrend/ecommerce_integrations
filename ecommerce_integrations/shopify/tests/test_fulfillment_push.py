@@ -177,6 +177,24 @@ class TestPushFulfillment(unittest.TestCase):
 			sf.FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False
 		)
 
+	def test_only_closed_and_cancelled_orders_count_as_shipped(self):
+		done = [{**self.FULFILLMENT_ORDER, "status": status} for status in ("closed", "cancelled")]
+		self.assertIsNone(self.push(orders=done))
+		self.so.db_set.assert_called_once_with(
+			sf.FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False
+		)
+
+	def test_an_unfinished_order_that_accepts_nothing_is_an_error_that_can_be_retried(self):
+		for status in ("on_hold", "scheduled", "incomplete"):
+			with self.subTest(status=status):
+				waiting = {**self.FULFILLMENT_ORDER, "status": status, "supported_actions": ["release_hold"]}
+				self.assertIsNone(self.push(orders=[{**self.FULFILLMENT_ORDER, "status": "closed"}, waiting]))
+				self.assertEqual([r[0] for r in self.requests], ["GET"])
+				self.assertIn("NICHT angelegt", self.note())
+				self.assertIn(status, self.note())
+				self.assertNotIn("closed", self.note())
+				self.so.db_set.assert_not_called()
+
 	def test_the_reason_of_a_refusal_reaches_the_order(self):
 		reason = "All fulfillment orders must be open"
 		for errors in ([reason], {"base": [reason]}, reason):
