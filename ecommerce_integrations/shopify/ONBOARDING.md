@@ -578,6 +578,7 @@ If it's old and the integration is making API calls, but the token isn't being r
 | Company | `cost_center` | Link Cost Center | yes (when enabled) | For SI/DN |
 | Order Sync | `sales_order_series` | Select | yes | Naming series |
 | Order Sync | `sync_delivery_note` | Check | — | Toggle DN sync |
+| Order Sync | `notify_customer_on_fulfillment` | Check | — | Default on. Shopify emails the customer when ERPNext creates the fulfillment; only relevant if DN sync is on |
 | Order Sync | `sync_sales_invoice` | Check | — | Toggle SI sync |
 | Order Sync | `delivery_note_series` | Select | yes if DN on | |
 | Order Sync | `sales_invoice_series` | Select | yes if SI on | |
