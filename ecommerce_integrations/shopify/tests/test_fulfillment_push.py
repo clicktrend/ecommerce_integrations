@@ -173,19 +173,24 @@ class TestPushFulfillment(unittest.TestCase):
 	def test_an_order_the_shop_already_shipped_is_left_alone(self):
 		self.assertIsNone(self.push(orders=[{**self.FULFILLMENT_ORDER, "status": "closed"}]))
 		self.assertEqual([r[0] for r in self.requests], ["GET"])
+		self.so.db_set.assert_called_once_with(
+			sf.FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False
+		)
 
 	def test_the_reason_of_a_refusal_reaches_the_order(self):
 		reason = "All fulfillment orders must be open"
-		for errors in ([reason], {"base": [reason]}):
+		for errors in ([reason], {"base": [reason]}, reason):
 			with self.subTest(errors=errors):
 				self.assertIsNone(self.push(created=(422, {"errors": errors})))
 				self.assertEqual(self.note(), f"Shopify: Shopify-Fulfillment NICHT angelegt: {reason}")
 				self.so.db_set.assert_not_called()
 
-	def test_a_refusal_the_library_cannot_parse_does_not_raise(self):
-		"""ShopifyAPI 12.4.0 fails on a plain string under "errors": the reason is lost, the order is safe."""
-		self.assertIsNone(self.push(created=(422, {"errors": "Not allowed"})))
+	def test_no_fulfillment_orders_at_all_is_an_error_that_can_be_retried(self):
+		"""Shopify answers a missing scope with an empty list, not with an error."""
+		self.assertIsNone(self.push(orders=[]))
+		self.assertEqual([r[0] for r in self.requests], ["GET"])
 		self.assertIn("NICHT angelegt", self.note())
+		self.assertIn("write_merchant_managed_fulfillment_orders", self.note())
 		self.so.db_set.assert_not_called()
 
 	def test_a_missing_permission_does_not_raise(self):

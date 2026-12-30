@@ -18,6 +18,12 @@ from ecommerce_integrations.shopify.constants import ORDER_FULFILLMENT_ID_FIELD,
 
 FULFILLMENT_ID_FIELD = ORDER_FULFILLMENT_ID_FIELD
 
+# Shopify answers a missing scope with an empty list, not with an error.
+NO_FULFILLMENT_ORDERS = (
+	"Shopify liefert keine Fulfillment Orders. Vermutlich fehlen der App Berechtigungen "
+	"(read_/write_merchant_managed_fulfillment_orders)"
+)
+
 
 def _note(so, text):
 	so.add_comment("Info", f"Shopify: {text}")
@@ -96,6 +102,21 @@ def notifies_customer(account):
 	return True if value is None else bool(cint(value))
 
 
+def save_error(fulfillment):
+	"""Save the fulfillment; returns None, or the reason Shopify gives for refusing it."""
+	try:
+		if fulfillment.save():
+			return None
+		reason = "; ".join(fulfillment.errors.full_messages())
+	except AttributeError:
+		# ShopifyAPI 12.4.0 cannot parse a plain string under "errors": read it from the answer.
+		answer = getattr(type(fulfillment).connection, "response", None)
+		if getattr(answer, "code", None) != 422:
+			raise
+		reason = str(frappe.parse_json(answer.body.decode()).get("errors") or "")
+	return reason or "Shopify refused the fulfillment"
+
+
 def push_fulfillment(so, tracking_number=None, carrier=None):
 	"""Create the Shopify fulfillment for a shipped B2C order. Returns the fulfillment id, or
 	None with the reason logged on the order. Never raises: the shipment bookkeeping in
@@ -120,6 +141,8 @@ def push_fulfillment(so, tracking_number=None, carrier=None):
 
 		with get_temp_session_context(account):
 			fulfillment_orders = [fo.to_dict() for fo in shopify.FulfillmentOrders.find(order_id=order_id)]
+			if not fulfillment_orders:
+				raise frappe.ValidationError(NO_FULFILLMENT_ORDERS)
 			payload = fulfillment_payload(
 				fulfillment_orders, tracking_number, carrier, notify_customer=notifies_customer(account)
 			)
@@ -128,9 +151,8 @@ def push_fulfillment(so, tracking_number=None, carrier=None):
 				so.db_set(FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False)
 				return None
 			fulfillment = FulfillmentV2(payload)
-			if not fulfillment.save():
-				errors = fulfillment.errors.full_messages() if fulfillment.errors else []
-				raise frappe.ValidationError("; ".join(errors) or "Shopify refused the fulfillment")
+			if error := save_error(fulfillment):
+				raise frappe.ValidationError(error)
 			fulfillment_id = str(fulfillment.id)
 	except Exception as exc:  # the shop must never roll back the shipment
 		frappe.log_error(title=f"B2C Shopify fulfillment for {so.name}", message=frappe.get_traceback())
