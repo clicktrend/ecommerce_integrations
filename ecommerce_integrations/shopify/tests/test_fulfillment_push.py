@@ -1,14 +1,18 @@
+import io
 import json
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
+from urllib.error import HTTPError
 
 import frappe
 import shopify
 from frappe.database.schema import DbColumn
+from pyactiveresource.connection import Connection
 
 from ecommerce_integrations.shopify import fulfillment_push as sf
+from ecommerce_integrations.shopify.constants import API_VERSION
 
 
 class TestCarrierNames(unittest.TestCase):
@@ -67,38 +71,90 @@ class TestFulfillmentPayload(unittest.TestCase):
 		)
 
 
-class TestPushFulfillment(unittest.TestCase):
-	"""push_fulfillment against a mocked Shopify API: what the shop is told about the customer mail."""
+class FakeResponse(io.BytesIO):
+	"""As much of an http.client.HTTPResponse as pyactiveresource reads."""
 
-	def push(self, **account):
-		so = mock.Mock()
-		so.name = "SO-1"
-		so.get = {"shopify_order_id": "77", "shopify_account": "shop"}.get
-		fulfillment_order = mock.Mock()
-		fulfillment_order.to_dict.return_value = {
-			"id": 11,
-			"status": "open",
-			"line_items": [{"id": 101, "fulfillable_quantity": 1}],
-		}
+	msg = "OK"
+	headers: ClassVar[dict] = {"Content-Type": "application/json"}
+
+	def __init__(self, code, body):
+		super().__init__(json.dumps(body).encode())
+		self.code = code
+
+
+class TestPushFulfillment(unittest.TestCase):
+	"""push_fulfillment through the real Shopify library; only the socket (Connection._urlopen) is
+	replaced, so a class or method the library does not have fails here as it would in the shop."""
+
+	FULFILLMENT_ORDER: ClassVar[dict] = {
+		"id": 11,
+		"status": "open",
+		"supported_actions": ["create_fulfillment"],
+		"line_items": [{"id": 101, "quantity": 2, "fulfillable_quantity": 1}],
+	}
+	CREATED: ClassVar[tuple] = (201, {"fulfillment": {"id": 555, "status": "success"}})
+
+	def push(self, created=CREATED, orders=None, **account):
+		self.requests = []
+		orders = [self.FULFILLMENT_ORDER] if orders is None else orders
+
+		def urlopen(connection, request):
+			body = json.loads(request.data) if request.data else None
+			self.requests.append((request.get_method(), request.full_url, body))
+			if request.get_method() == "GET":
+				return FakeResponse(200, {"fulfillment_orders": orders})
+			code, answer = created
+			if code >= 400:  # urllib raises these, the library turns them into its own errors
+				raise HTTPError(request.full_url, code, "refused", {}, FakeResponse(code, answer))
+			return FakeResponse(code, answer)
+
+		self.so = mock.Mock()
+		self.so.name = "SO-1"
+		self.so.get = {"shopify_order_id": "77", "shopify_account": "shop"}.get
+		account = frappe._dict({"sync_delivery_note": 1, "shopify_url": "example.myshopify.com", **account})
+		account.get_password = lambda field: "token"
+		self.addCleanup(shopify.ShopifyResource.clear_session)
 		with (
-			mock.patch.object(sf.frappe, "get_doc", return_value=frappe._dict(account)),
-			mock.patch(
-				"ecommerce_integrations.shopify.connection.get_temp_session_context",
-				return_value=nullcontext(),
-			),
-			mock.patch.object(shopify.FulfillmentOrders, "find", return_value=[fulfillment_order]),
-			# create=True: ShopifyAPI 12.4.0 does not export FulfillmentV2 from the package top level.
-			mock.patch.object(shopify, "FulfillmentV2", create=True) as fulfillment,
+			mock.patch.object(sf.frappe, "get_doc", return_value=account),
+			mock.patch.object(sf.frappe, "log_error"),
+			mock.patch.object(sf.frappe, "get_traceback", return_value=""),
+			mock.patch.object(Connection, "_urlopen", urlopen),
 		):
-			fulfillment.return_value.save.return_value = True
-			fulfillment.return_value.id = 555
-			result = sf.push_fulfillment(so, "1", "DHL")
-		return result, fulfillment
+			return sf.push_fulfillment(self.so, "1", "DHL")
+
+	def note(self):
+		return self.so.add_comment.call_args[0][1]
 
 	def notified(self, **account):
-		result, fulfillment = self.push(sync_delivery_note=1, **account)
-		self.assertEqual(result, "555")
-		return fulfillment.call_args[0][0]["notify_customer"]
+		self.assertEqual(self.push(**account), "555", self.note())
+		return self.requests[1][2]["fulfillment"]["notify_customer"]
+
+	def test_the_requests_shopify_receives(self):
+		self.assertEqual(self.push(notify_customer_on_fulfillment=0), "555", self.note())
+		base = f"https://example.myshopify.com/admin/api/{API_VERSION}"
+		self.assertEqual(
+			self.requests,
+			[
+				("GET", f"{base}/orders/77/fulfillment_orders.json", None),
+				(
+					"POST",
+					f"{base}/fulfillments.json",
+					{
+						"fulfillment": {
+							"line_items_by_fulfillment_order": [
+								{
+									"fulfillment_order_id": 11,
+									"fulfillment_order_line_items": [{"id": 101, "quantity": 1}],
+								}
+							],
+							"notify_customer": False,
+							"tracking_info": {"number": "1", "company": "DHL"},
+						}
+					},
+				),
+			],
+		)
+		self.so.db_set.assert_called_once_with(sf.FULFILLMENT_ID_FIELD, "555", update_modified=False)
 
 	def test_switch_on_lets_the_shop_mail_the_customer(self):
 		self.assertIs(self.notified(notify_customer_on_fulfillment=1), True)
@@ -110,10 +166,32 @@ class TestPushFulfillment(unittest.TestCase):
 		self.assertIs(self.notified(), True)
 		self.assertIs(self.notified(notify_customer_on_fulfillment=None), True)
 
-	def test_no_fulfillment_at_all_while_the_sync_is_off(self):
-		result, fulfillment = self.push(sync_delivery_note=0, notify_customer_on_fulfillment=1)
-		self.assertIsNone(result)
-		fulfillment.assert_not_called()
+	def test_no_request_at_all_while_the_sync_is_off(self):
+		self.assertIsNone(self.push(sync_delivery_note=0, notify_customer_on_fulfillment=1))
+		self.assertEqual(self.requests, [])
+
+	def test_an_order_the_shop_already_shipped_is_left_alone(self):
+		self.assertIsNone(self.push(orders=[{**self.FULFILLMENT_ORDER, "status": "closed"}]))
+		self.assertEqual([r[0] for r in self.requests], ["GET"])
+
+	def test_the_reason_of_a_refusal_reaches_the_order(self):
+		reason = "All fulfillment orders must be open"
+		for errors in ([reason], {"base": [reason]}):
+			with self.subTest(errors=errors):
+				self.assertIsNone(self.push(created=(422, {"errors": errors})))
+				self.assertEqual(self.note(), f"Shopify: Shopify-Fulfillment NICHT angelegt: {reason}")
+				self.so.db_set.assert_not_called()
+
+	def test_a_refusal_the_library_cannot_parse_does_not_raise(self):
+		"""ShopifyAPI 12.4.0 fails on a plain string under "errors": the reason is lost, the order is safe."""
+		self.assertIsNone(self.push(created=(422, {"errors": "Not allowed"})))
+		self.assertIn("NICHT angelegt", self.note())
+		self.so.db_set.assert_not_called()
+
+	def test_a_missing_permission_does_not_raise(self):
+		self.assertIsNone(self.push(created=(403, {"errors": "scope missing"})))
+		self.assertIn("NICHT angelegt", self.note())
+		self.so.db_set.assert_not_called()
 
 
 class TestNotifyCustomerField(unittest.TestCase):

@@ -114,6 +114,7 @@ def push_fulfillment(so, tracking_number=None, carrier=None):
 
 	try:
 		import shopify
+		from shopify.resources.fulfillment import FulfillmentV2  # not exported by the package itself
 
 		from ecommerce_integrations.shopify.connection import get_temp_session_context
 
@@ -126,7 +127,7 @@ def push_fulfillment(so, tracking_number=None, carrier=None):
 				_note(so, "Shopify-Fulfillment: im Shop ist nichts mehr offen (bereits erfüllt)")
 				so.db_set(FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False)
 				return None
-			fulfillment = shopify.FulfillmentV2(payload)
+			fulfillment = FulfillmentV2(payload)
 			if not fulfillment.save():
 				errors = fulfillment.errors.full_messages() if fulfillment.errors else []
 				raise frappe.ValidationError("; ".join(errors) or "Shopify refused the fulfillment")
