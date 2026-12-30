@@ -36,6 +36,7 @@
   "shipping_item",
   "column_break_27",
   "sync_delivery_note",
+  "notify_customer_on_fulfillment",
   "sync_sales_invoice",
   "sync_payment_status",
   "add_shipping_as_item",
@@ -248,6 +249,14 @@
    "label": "Import Delivery Notes from Shopify on Shipment"
   },
   {
+   "default": "1",
+   "depends_on": "eval:doc.sync_delivery_note==1",
+   "description": "When ERPNext creates a fulfillment in the shop, Shopify emails the customer its shipping confirmation. Turn this off if the shipping email is sent from ERPNext, otherwise the customer gets two.",
+   "fieldname": "notify_customer_on_fulfillment",
+   "fieldtype": "Check",
+   "label": "Let Shopify Email the Customer on Shipment"
+  },
+  {
    "depends_on": "eval:doc.sync_delivery_note==1",
    "fieldname": "delivery_note_series",
    "fieldtype": "Select",
@@ -449,7 +458,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 0,
  "links": [],
- "modified": "2026-12-29 12:00:00.000000",
+ "modified": "2026-12-30 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "shopify",
  "name": "Shopify Account",

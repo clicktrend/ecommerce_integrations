@@ -92,9 +92,17 @@ read_customers, write_customers
 read_inventory, write_inventory
 read_locations
 read_fulfillments, write_fulfillments
-read_assigned_fulfillment_orders
-read_merchant_managed_fulfillment_orders
+read_assigned_fulfillment_orders, write_assigned_fulfillment_orders
+read_merchant_managed_fulfillment_orders, write_merchant_managed_fulfillment_orders
 ```
+
+The fulfillment order scopes are what lets ERPNext create fulfillments: Shopify requires one of the
+`write_*_fulfillment_orders` scopes for it
+([fulfillmentCreate](https://shopify.dev/docs/api/admin-graphql/latest/mutations/fulfillmentCreate)).
+`merchant_managed` covers the shop's own locations, `assigned` those of the app's own fulfillment
+service. Without them Shopify returns an empty list instead of an error, and the sales order gets a
+note that the fulfillment was not created. `write_fulfillments` alone is not enough: it covers
+[FulfillmentService](https://shopify.dev/docs/api/usage/access-scopes).
 
 **Webhook scope** is implicit — the app must be allowed to register webhooks to your callback URL.
 
@@ -578,6 +586,7 @@ If it's old and the integration is making API calls, but the token isn't being r
 | Company | `cost_center` | Link Cost Center | yes (when enabled) | For SI/DN |
 | Order Sync | `sales_order_series` | Select | yes | Naming series |
 | Order Sync | `sync_delivery_note` | Check | — | Toggle DN sync |
+| Order Sync | `notify_customer_on_fulfillment` | Check | — | Default on. Shopify emails the customer when ERPNext creates the fulfillment; only relevant if DN sync is on |
 | Order Sync | `sync_sales_invoice` | Check | — | Toggle SI sync |
 | Order Sync | `delivery_note_series` | Select | yes if DN on | |
 | Order Sync | `sales_invoice_series` | Select | yes if SI on | |
