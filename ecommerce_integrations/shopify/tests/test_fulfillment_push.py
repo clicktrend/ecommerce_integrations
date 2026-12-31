@@ -54,22 +54,37 @@ class TestFulfillmentPayload(unittest.TestCase):
 	def test_only_open_orders_with_fulfillable_lines_are_used(self):
 		self.assertEqual(
 			sf.open_fulfillment_orders(self.orders()),
-			[{"fulfillment_order_id": 11, "fulfillment_order_line_items": [{"id": 101, "quantity": 1}]}],
+			[[{"fulfillment_order_id": 11, "fulfillment_order_line_items": [{"id": 101, "quantity": 1}]}]],
 		)
 
+	def test_a_line_without_open_units_is_never_reported_with_its_full_quantity(self):
+		def lines(*rows):
+			return [{"id": 11, "status": "open", "line_items": list(rows)}]
+
+		shipped = {"id": 101, "quantity": 3, "fulfillable_quantity": 0}
+		rest = {"id": 102, "quantity": 3, "fulfillable_quantity": 2}
+		self.assertEqual(
+			sf.open_fulfillment_orders(lines(shipped, rest))[0][0]["fulfillment_order_line_items"],
+			[{"id": 102, "quantity": 2}],
+		)
+		self.assertEqual(sf.open_fulfillment_orders(lines(shipped)), [])
+		self.assertEqual(sf.waiting_statuses(lines(shipped)), [])
+		without_field = sf.open_fulfillment_orders(lines({"id": 103, "quantity": 3}))
+		self.assertEqual(without_field[0][0]["fulfillment_order_line_items"], [{"id": 103, "quantity": 3}])
+
 	def test_payload_carries_tracking_and_notifies_the_customer(self):
-		payload = sf.fulfillment_payload(self.orders(), "00340434161094055555", "DHL")
+		[payload] = sf.fulfillment_payloads(self.orders(), "00340434161094055555", "DHL")
 		self.assertEqual(payload["tracking_info"], {"number": "00340434161094055555", "company": "DHL"})
 		self.assertTrue(payload["notify_customer"])
 		self.assertEqual(payload["line_items_by_fulfillment_order"][0]["fulfillment_order_id"], 11)
 
 	def test_payload_can_keep_the_shop_from_mailing_the_customer(self):
-		payload = sf.fulfillment_payload(self.orders(), "1", "DHL", notify_customer=False)
+		[payload] = sf.fulfillment_payloads(self.orders(), "1", "DHL", notify_customer=False)
 		self.assertIs(payload["notify_customer"], False)
 
 	def test_nothing_open_means_no_payload(self):
-		self.assertIsNone(
-			sf.fulfillment_payload([{"id": 12, "status": "closed", "line_items": []}], "1", "DHL")
+		self.assertEqual(
+			sf.fulfillment_payloads([{"id": 12, "status": "closed", "line_items": []}], "1", "DHL"), []
 		)
 
 
@@ -116,7 +131,7 @@ class ShopTestCase(unittest.TestCase):
 			self.requests.append((request.get_method(), request.full_url, body))
 			if request.get_method() == "GET":
 				return FakeResponse(200, {"fulfillment_orders": orders})
-			code, answer = created
+			code, answer = created(body["fulfillment"]) if callable(created) else created
 			if code >= 400:  # urllib raises these, the library turns them into its own errors
 				raise HTTPError(request.full_url, code, "refused", {}, FakeResponse(code, answer))
 			return FakeResponse(code, answer)
@@ -410,6 +425,96 @@ class TestRetryFailed(ShopTestCase):
 			self.ship(so, created=self.DOWN)
 		self.assertIn("NICHT angelegt", self.notes(so)[0])
 		self.assertNotIn("stündlich", self.notes(so)[0])
+
+	def fulfillment_order(self, id, status="open", location=1, open_units=1):
+		return {
+			"id": id,
+			"status": status,
+			"assigned_location_id": location,
+			"supported_actions": ["create_fulfillment"] if status == "open" else ["release_hold"],
+			"line_items": [{"id": id * 10, "quantity": 1, "fulfillable_quantity": open_units}],
+		}
+
+	def closed(self, id, location=1):
+		return self.fulfillment_order(id, "closed", location, open_units=0)
+
+	def reported(self):
+		"""The fulfillment orders of each fulfillment sent to the shop, one list per request."""
+		return [
+			[row["fulfillment_order_id"] for row in body["fulfillment"]["line_items_by_fulfillment_order"]]
+			for method, _url, body in self.requests
+			if method == "POST"
+		]
+
+	def test_the_part_on_hold_is_reported_after_its_release(self):
+		so = self.order()
+		self.ship(so, orders=[self.fulfillment_order(11), self.fulfillment_order(12, "on_hold")])
+		self.assertEqual(self.reported(), [[11]])
+		self.assertIsNone(so.get(sf.FULFILLMENT_ID_FIELD))
+		self.assertIn("on_hold", self.notes(so)[-1])
+		self.log_error.assert_not_called()
+
+		still_held = [self.closed(11), self.fulfillment_order(12, "on_hold")]
+		self.assertEqual(self.run_job(orders=still_held), {"open": 1, "sent": 0})
+		self.ship(so, orders=still_held)  # the shipment reported a second time
+		self.assertEqual(self.reported(), [])
+		self.assertEqual(len(self.logs), 1)
+
+		released = [self.closed(11), self.fulfillment_order(12)]
+		self.assertEqual(self.run_job(orders=released), {"open": 1, "sent": 1})
+		self.assertEqual(self.reported(), [[12]])
+		self.assertEqual(so.get(sf.FULFILLMENT_ID_FIELD), "555")
+		self.assertEqual(self.logs["log-1"].status, "Success")
+		self.assertEqual(self.run_job(orders=released), {"open": 0, "sent": 0})
+
+	def test_a_retry_that_reports_a_part_stays_queued_for_the_rest(self):
+		so = self.order()
+		self.ship(so, created=self.DOWN)
+		held = self.fulfillment_order(12, "on_hold")
+		self.assertEqual(self.run_job(orders=[self.fulfillment_order(11), held]), {"open": 1, "sent": 1})
+		self.assertEqual(self.reported(), [[11]])
+		self.assertEqual(self.logs["log-1"].status, "Queued")
+		self.assertIn("on_hold", self.logs["log-1"].message)
+		self.run_job(orders=[self.closed(11), self.fulfillment_order(12)])
+		self.assertEqual(self.reported(), [[12]])
+		self.assertEqual(self.logs["log-1"].status, "Success")
+
+	def test_one_fulfillment_per_location(self):
+		so = self.order()
+		ids = iter((555, 556))
+		self.ship(
+			so,
+			orders=[
+				self.fulfillment_order(11, location=1),
+				self.fulfillment_order(12, location=2),
+				self.fulfillment_order(13, location=1),
+			],
+			created=lambda body: (201, {"fulfillment": {"id": next(ids), "status": "success"}}),
+		)
+		self.assertEqual(self.reported(), [[11, 13], [12]])
+		self.assertEqual(so.get(sf.FULFILLMENT_ID_FIELD), "555, 556")
+		self.assertEqual(self.logs, {})
+
+	def test_a_location_that_failed_is_repeated_without_the_others(self):
+		def first_location_only(body):
+			ids = [row["fulfillment_order_id"] for row in body["line_items_by_fulfillment_order"]]
+			return self.CREATED if ids == [11] else (422, {"errors": ["location is busy"]})
+
+		for order in ((11, 12), (12, 11)):  # whichever location comes first
+			with self.subTest(order=order):
+				self.logs.clear()
+				so = self.order()
+				self.ship(
+					so,
+					orders=[self.fulfillment_order(id, location=id) for id in order],
+					created=first_location_only,
+				)
+				self.assertEqual(self.reported(), [[id] for id in order])
+				self.assertIsNone(so.get(sf.FULFILLMENT_ID_FIELD))
+				self.assertIn("location is busy", self.notes(so)[-1])
+				self.run_job(orders=[self.closed(11, 11), self.fulfillment_order(12, location=12)])
+				self.assertEqual(self.reported(), [[12]])
+				self.assertEqual(so.get(sf.FULFILLMENT_ID_FIELD), "555")
 
 	def test_the_job_is_scheduled(self):
 		from ecommerce_integrations import hooks
