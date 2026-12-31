@@ -7,8 +7,13 @@ the order in the shop. Whether Shopify then sends its own shipping mail is the a
 `notify_customer_on_fulfillment` switch (on by default).
 
 Guarded by the account's `sync_delivery_note` switch ("erzeugt Fulfillments im Shop", README
-§2): off in dev, where the token is read-only anyway. Idempotent: the fulfillment id is kept
-on the sales order, and fulfillment orders the shop already closed are left alone.
+§2): off in dev, where the token is read-only anyway. Idempotent: every attempt asks the shop first
+and reports only what is still open there. Once nothing is left, the fulfillment id is kept on the
+sales order and ends the reporting.
+
+Shopify takes one location per fulfillment, so an order that ships from several locations gets one
+fulfillment each. What the shop does not take yet (on hold, or one location failed) is queued like a
+failed attempt, and the order keeps no fulfillment id until that rest is reported too.
 
 A failed attempt leaves a row in the Ecommerce Integration Log (method RETRY_METHOD, status
 "Queued") with the tracking data, and an hourly job works through these rows. The row is the only
@@ -76,9 +81,16 @@ def carrier_name(carrier):
 	return str(carrier).strip()
 
 
+def open_quantity(line):
+	"""The units of a line that still have to ship; 0 means none, only a missing field falls back."""
+	quantity = line.get("fulfillable_quantity")
+	return cint(line.get("quantity") if quantity is None else quantity)
+
+
 def open_fulfillment_orders(fulfillment_orders):
-	"""The fulfillment orders that still accept a fulfillment (open/in progress, not on hold)."""
-	result = []
+	"""The fulfillment orders that still accept a fulfillment (open/in progress, not on hold), as
+	lists of `line_items_by_fulfillment_order` per assigned location."""
+	by_location = {}
 	for fo in fulfillment_orders:
 		status = (fo.get("status") or "").lower()
 		actions = fo.get("supported_actions") or []
@@ -87,34 +99,54 @@ def open_fulfillment_orders(fulfillment_orders):
 		if actions and "create_fulfillment" not in actions:
 			continue
 		lines = [
-			{"id": line["id"], "quantity": line.get("fulfillable_quantity") or line.get("quantity") or 0}
+			{"id": line["id"], "quantity": open_quantity(line)}
 			for line in fo.get("line_items") or []
-			if (line.get("fulfillable_quantity") or line.get("quantity") or 0) > 0
+			if open_quantity(line) > 0
 		]
 		if lines:
-			result.append({"fulfillment_order_id": fo["id"], "fulfillment_order_line_items": lines})
-	return result
+			by_location.setdefault(fo.get("assigned_location_id"), []).append(
+				{"fulfillment_order_id": fo["id"], "fulfillment_order_line_items": lines}
+			)
+	return list(by_location.values())
 
 
-def unfinished_statuses(fulfillment_orders):
-	"""The statuses of the fulfillment orders that are neither closed nor cancelled (e.g. on hold)."""
-	statuses = {(fo.get("status") or "unknown").lower() for fo in fulfillment_orders}
-	return sorted(statuses - {"closed", "cancelled"})
+def is_finished(fulfillment_order):
+	"""Closed, cancelled, or open without a unit left to ship. On hold is never finished."""
+	status = (fulfillment_order.get("status") or "").lower()
+	if status in ("closed", "cancelled"):
+		return True
+	lines = fulfillment_order.get("line_items") or []
+	return status in ("open", "in_progress") and bool(lines) and not any(map(open_quantity, lines))
 
 
-def fulfillment_payload(fulfillment_orders, tracking_number=None, carrier=None, notify_customer=True):
-	"""The FulfillmentV2 body for the open fulfillment orders, or None when nothing is left to ship."""
-	lines = open_fulfillment_orders(fulfillment_orders)
-	if not lines:
-		return None
-	payload = {"line_items_by_fulfillment_order": lines, "notify_customer": bool(notify_customer)}
-	if tracking_number:
-		tracking = {"number": str(tracking_number)}
-		company = carrier_name(carrier)
-		if company:
-			tracking["company"] = company
-		payload["tracking_info"] = tracking
-	return payload
+def waiting_statuses(fulfillment_orders):
+	"""The statuses of the unfinished fulfillment orders that accept no fulfillment now (e.g. on hold)."""
+	accepted = {
+		row["fulfillment_order_id"] for rows in open_fulfillment_orders(fulfillment_orders) for row in rows
+	}
+	return sorted(
+		{
+			(fo.get("status") or "unknown").lower()
+			for fo in fulfillment_orders
+			if fo["id"] not in accepted and not is_finished(fo)
+		}
+	)
+
+
+def fulfillment_payloads(fulfillment_orders, tracking_number=None, carrier=None, notify_customer=True):
+	"""The FulfillmentV2 bodies for the open fulfillment orders, one per location (Shopify refuses
+	several locations in one fulfillment). Empty when the shop accepts nothing."""
+	payloads = []
+	for lines in open_fulfillment_orders(fulfillment_orders):
+		payload = {"line_items_by_fulfillment_order": lines, "notify_customer": bool(notify_customer)}
+		if tracking_number:
+			tracking = {"number": str(tracking_number)}
+			company = carrier_name(carrier)
+			if company:
+				tracking["company"] = company
+			payload["tracking_info"] = tracking
+		payloads.append(payload)
+	return payloads
 
 
 def notifies_customer(account):
@@ -140,8 +172,8 @@ def save_error(fulfillment):
 
 
 def push_fulfillment(so, tracking_number=None, carrier=None):
-	"""Create the Shopify fulfillment for a shipped B2C order. Returns the fulfillment id, or
-	None with the reason logged on the order. Never raises: the shipment bookkeeping in
+	"""Create the Shopify fulfillment for a shipped B2C order. Returns the fulfillment id (several
+	are joined with a comma), or None with the reason logged on the order. Never raises: the shipment bookkeeping in
 	ERPNext must not depend on the shop. A failed attempt is queued for the hourly job."""
 	account_name = so.get("shopify_account")
 	if not so.get(ORDER_ID_FIELD) or not account_name:
@@ -155,7 +187,13 @@ def push_fulfillment(so, tracking_number=None, carrier=None):
 		return None
 
 	try:
-		return _create_fulfillment(so, account, tracking_number, carrier)
+		fulfillment_id, rest = _create_fulfillment(so, account, tracking_number, carrier)
+		if rest:
+			text = f"Shopify-Fulfillment unvollständig: {rest}"
+			if queue_retry(so, tracking_number, carrier, rest):
+				text += f". Der Rest wird {RETRY_MAX_AGE_DAYS} Tage lang stündlich erneut versucht"
+			_note(so, text)
+		return fulfillment_id
 	except Exception as exc:  # the shop must never roll back the shipment
 		frappe.log_error(title=f"B2C Shopify fulfillment for {so.name}", message=frappe.get_traceback())
 		text = f"Shopify-Fulfillment NICHT angelegt: {exc}"
@@ -166,40 +204,60 @@ def push_fulfillment(so, tracking_number=None, carrier=None):
 
 
 def _create_fulfillment(so, account, tracking_number, carrier):
-	"""Talk to the shop and keep the fulfillment id on the order. Raises when the shop refuses;
-	returns None when the shop has nothing left to ship."""
+	"""Report to the shop what is open there. Returns (fulfillment id, rest): `rest` says why a part
+	is not reported yet, and only without a rest the id is kept on the order. The id is None when the
+	shop has nothing left to ship. Raises when nothing at all could be reported."""
 	import shopify
-	from shopify.resources.fulfillment import FulfillmentV2  # not exported by the package itself
 
 	from ecommerce_integrations.shopify.connection import get_temp_session_context
 
+	created, problems, failure = [], [], None
 	with get_temp_session_context(account):
 		orders = shopify.FulfillmentOrders.find(order_id=so.get(ORDER_ID_FIELD))
 		fulfillment_orders = [fo.to_dict() for fo in orders]
 		if not fulfillment_orders:
 			raise frappe.ValidationError(NO_FULFILLMENT_ORDERS)
-		payload = fulfillment_payload(
+		payloads = fulfillment_payloads(
 			fulfillment_orders, tracking_number, carrier, notify_customer=notifies_customer(account)
 		)
-		if payload is None:
-			if waiting := unfinished_statuses(fulfillment_orders):
-				raise frappe.ValidationError(
-					f"Die Fulfillment Orders im Shop nehmen gerade kein Fulfillment an (Status: {', '.join(waiting)})"
-				)
-			_note(so, "Shopify-Fulfillment: im Shop ist nichts mehr offen (bereits erfüllt)")
-			so.db_set(FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False)
-			return None
-		fulfillment = FulfillmentV2(payload)
-		if error := save_error(fulfillment):
-			raise frappe.ValidationError(error)
-		fulfillment_id = str(fulfillment.id)
+		for payload in payloads:
+			try:
+				created.append(_save_fulfillment(payload))
+			except Exception as exc:  # the other locations are reported all the same
+				failure = failure or exc
+				problems.append(str(exc))
 
-	so.db_set(FULFILLMENT_ID_FIELD, fulfillment_id, update_modified=False)
+	if failure and not created:
+		raise failure
+	if waiting := waiting_statuses(fulfillment_orders):
+		problems.append(
+			f"Die Fulfillment Orders im Shop nehmen gerade kein Fulfillment an (Status: {', '.join(waiting)})"
+		)
+	if not created:
+		if problems:
+			raise frappe.ValidationError("; ".join(problems))
+		_note(so, "Shopify-Fulfillment: im Shop ist nichts mehr offen (bereits erfüllt)")
+		so.db_set(FULFILLMENT_ID_FIELD, "already-fulfilled", update_modified=False)
+		return None, None
+
+	fulfillment_id = ", ".join(created)
 	_note(
 		so,
 		f"Shopify-Fulfillment {fulfillment_id} angelegt ({carrier_name(carrier) or '?'} {tracking_number or ''})",
 	)
-	return fulfillment_id
+	if not problems:
+		so.db_set(FULFILLMENT_ID_FIELD, fulfillment_id, update_modified=False)
+	return fulfillment_id, "; ".join(problems) or None
+
+
+def _save_fulfillment(payload):
+	"""Create one fulfillment in the shop and return its id; raises when the shop refuses."""
+	from shopify.resources.fulfillment import FulfillmentV2  # not exported by the package itself
+
+	fulfillment = FulfillmentV2(payload)
+	if error := save_error(fulfillment):
+		raise frappe.ValidationError(error)
+	return str(fulfillment.id)
 
 
 def queue_retry(so, tracking_number, carrier, reason):
@@ -288,8 +346,8 @@ def _retry(name, give_up):
 		return False
 
 	data = json.loads(log.request_data)
-	fulfillment_id = _create_fulfillment(so, account, data["tracking_number"], data["carrier"])
-	log.db_set({"status": "Success"})
+	fulfillment_id, rest = _create_fulfillment(so, account, data["tracking_number"], data["carrier"])
+	log.db_set({"message": rest} if rest else {"status": "Success"})
 	return bool(fulfillment_id)
 
 
