@@ -22,6 +22,7 @@ has none, so turning the switch on later reports no old orders.
 """
 
 import json
+from urllib.parse import quote
 
 import frappe
 from frappe.utils import add_days, cint, get_datetime, now_datetime
@@ -50,10 +51,14 @@ def _note(so, text):
 	so.add_comment("Info", f"Shopify: {text}")
 
 
+DHL_PARCEL = "DHL Paket"
+
 # Oro/Marello shipping method codes -> the carrier name Shopify shows the customer (tracking link).
+# "DHL" is on Shopify's list, but the shop shows it as "DHL Express" and links to the express tracking, which
+# does not know a parcel. DHL's parcel service therefore goes out under its own name, with its own link.
 CARRIERS = {
-	"dhl": "DHL",
-	"dhl_intl": "DHL",
+	"dhl": DHL_PARCEL,
+	"dhl_intl": DHL_PARCEL,
 	"dhl_express": "DHL Express",
 	"wpost": "Deutsche Post",
 	"wpost_intl": "Deutsche Post",
@@ -67,17 +72,22 @@ CARRIERS = {
 	"gls": "GLS",
 }
 
+# Carriers Shopify does not know by name: without a url it would guess one from the number. A url has
+# priority over the name and the number (FulfillmentTrackingInput.url).
+TRACKING_URLS = {
+	DHL_PARCEL: "https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode={number}",
+}
+
 
 def carrier_name(carrier):
 	"""Map a Marello/Oro method code or free text to a Shopify carrier name; unknown text passes through."""
 	if not carrier:
 		return None
-	key = str(carrier).strip().lower().replace("manual_shipping_", "")
-	if key in CARRIERS:
-		return CARRIERS[key]
-	for code, name in CARRIERS.items():
+	key = str(carrier).strip().lower().replace("manual_shipping_", "").replace(" ", "_")
+	# The longest code first: "DHL Express" is not DHL's parcel service.
+	for code in sorted(CARRIERS, key=len, reverse=True):
 		if key.startswith(code):
-			return name
+			return CARRIERS[code]
 	return str(carrier).strip()
 
 
@@ -144,6 +154,8 @@ def fulfillment_payloads(fulfillment_orders, tracking_number=None, carrier=None,
 			company = carrier_name(carrier)
 			if company:
 				tracking["company"] = company
+			if url := TRACKING_URLS.get(company):
+				tracking["url"] = url.format(number=quote(str(tracking_number).strip(), safe=""))
 			payload["tracking_info"] = tracking
 		payloads.append(payload)
 	return payloads

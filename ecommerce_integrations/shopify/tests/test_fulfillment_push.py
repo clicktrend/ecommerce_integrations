@@ -16,13 +16,17 @@ from pyactiveresource.connection import Connection
 from ecommerce_integrations.shopify import fulfillment_push as sf
 from ecommerce_integrations.shopify.constants import API_VERSION
 
+DHL_TRACKING = {"number": "1", "company": "DHL Paket", "url": sf.TRACKING_URLS["DHL Paket"].format(number="1")}
+
 
 class TestCarrierNames(unittest.TestCase):
 	def test_marello_codes_map_to_shopify_carriers(self):
-		self.assertEqual(sf.carrier_name("DHL"), "DHL")
+		for code in ("DHL", "dhl", "dhl_intl", "dhl_national", "manual_shipping_dhl"):
+			self.assertEqual(sf.carrier_name(code), "DHL Paket", code)
 		self.assertEqual(sf.carrier_name("wpost_intl_prem"), "Deutsche Post")
 		self.assertEqual(sf.carrier_name("manual_shipping_dpd"), "DPD")
-		self.assertEqual(sf.carrier_name("dhl_express"), "DHL Express")
+		for code in ("dhl_express", "DHL Express", "dhl_express_12"):
+			self.assertEqual(sf.carrier_name(code), "DHL Express", code)
 
 	def test_unknown_text_passes_through_and_empty_is_none(self):
 		self.assertEqual(sf.carrier_name(" Kurier Meier "), "Kurier Meier")
@@ -74,9 +78,33 @@ class TestFulfillmentPayload(unittest.TestCase):
 
 	def test_payload_carries_tracking_and_notifies_the_customer(self):
 		[payload] = sf.fulfillment_payloads(self.orders(), "00340434161094055555", "DHL")
-		self.assertEqual(payload["tracking_info"], {"number": "00340434161094055555", "company": "DHL"})
+		self.assertEqual(
+			payload["tracking_info"],
+			{
+				"number": "00340434161094055555",
+				"company": "DHL Paket",
+				"url": "https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode=00340434161094055555",
+			},
+		)
 		self.assertTrue(payload["notify_customer"])
 		self.assertEqual(payload["line_items_by_fulfillment_order"][0]["fulfillment_order_id"], 11)
+
+	def test_only_a_dhl_parcel_brings_its_own_link(self):
+		for carrier, company in (
+			("DHL Express", "DHL Express"),
+			("Deutsche Post", "Deutsche Post"),
+			("DPD", "DPD"),
+			("UPS", "UPS"),
+			("Hermes", "Hermes"),
+			("GLS", "GLS"),
+			("Kurier Meier", "Kurier Meier"),
+		):
+			[payload] = sf.fulfillment_payloads(self.orders(), "1", carrier)
+			self.assertEqual(payload["tracking_info"], {"number": "1", "company": company})
+		[payload] = sf.fulfillment_payloads(self.orders(), "1")
+		self.assertEqual(payload["tracking_info"], {"number": "1"})
+		[payload] = sf.fulfillment_payloads(self.orders(), " 1 &x=2", "DHL")
+		self.assertTrue(payload["tracking_info"]["url"].endswith("?piececode=1%20%26x%3D2"))
 
 	def test_payload_can_keep_the_shop_from_mailing_the_customer(self):
 		[payload] = sf.fulfillment_payloads(self.orders(), "1", "DHL", notify_customer=False)
@@ -181,7 +209,7 @@ class TestPushFulfillment(ShopTestCase):
 								}
 							],
 							"notify_customer": False,
-							"tracking_info": {"number": "1", "company": "DHL"},
+							"tracking_info": DHL_TRACKING,
 						}
 					},
 				),
@@ -334,7 +362,7 @@ class TestRetryFailed(ShopTestCase):
 		self.assertEqual(self.log_error.call_count, 1)
 		self.assertEqual(self.run_job(), {"open": 1, "sent": 1})
 		body = self.requests[1][2]["fulfillment"]
-		self.assertEqual(body["tracking_info"], {"number": "1", "company": "DHL"})
+		self.assertEqual(body["tracking_info"], DHL_TRACKING)
 		self.assertEqual(so.get(sf.FULFILLMENT_ID_FIELD), "555")
 		self.assertEqual(self.logs["log-1"].status, "Success")
 		self.assertEqual(self.run_job(), {"open": 0, "sent": 0})
