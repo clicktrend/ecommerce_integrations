@@ -24,6 +24,7 @@ from ecommerce_integrations.shopify.constants import (
 	ORDER_PLACED_AT_FIELD,
 	ORDER_STATUS_FIELD,
 	ACCOUNT_DOCTYPE,
+	RATE_PRECISION,
 	# SETTING_DOCTYPE,
 )
 from ecommerce_integrations.shopify.customer import ShopifyCustomer, customer_display_name, order_billing_address
@@ -365,6 +366,7 @@ def get_order_items(order_items, setting, delivery_date, taxes_inclusive):
 				)
 				items = []
 				continue
+			rate = _get_item_price(shopify_item, taxes_inclusive)
 			items.append(
 				{
 					"item_code": item_code,
@@ -374,7 +376,10 @@ def get_order_items(order_items, setting, delivery_date, taxes_inclusive):
 					"item_name": item_code
 					if name_from_code and not custom_line
 					else cstr(shopify_item.get("name") or shopify_item.get("title")).strip()[:140],
-					"rate": _get_item_price(shopify_item, taxes_inclusive),
+					"rate": rate,
+					# ERPNext reads a rate of 0 as "not set" and fills in the price list rate. A line the
+					# customer got for nothing has to say so.
+					"discount_percentage": 0 if rate else 100,
 					"delivery_date": delivery_date,
 					"qty": shopify_item.get("quantity"),
 					"stock_uom": shopify_item.get("uom") or "Nos",
@@ -426,6 +431,10 @@ def _is_plugin_bookkeeping(name: str) -> bool:
 
 
 def _get_item_price(line_item, taxes_inclusive: bool) -> float:
+	"""What one unit cost after the line's discount. The shop discounts the line as a whole, so this is
+	rarely a full cent: 500 x 0.01 less 4.85 is 0.0003 a piece. ERPNext multiplies the rate by the
+	quantity, so the rate keeps its decimals (RATE_PRECISION) and the amount is the shop's to the cent.
+	"""
 	price = flt(line_item.get("price"))
 	qty = cint(line_item.get("quantity"))
 
@@ -433,13 +442,13 @@ def _get_item_price(line_item, taxes_inclusive: bool) -> float:
 	total_discount = _get_total_discount(line_item)
 
 	if not taxes_inclusive:
-		return price - (total_discount / qty)
+		return flt(price - total_discount / qty, RATE_PRECISION)
 
 	total_taxes = 0.0
 	for tax in line_item.get("tax_lines"):
 		total_taxes += flt(tax.get("price"))
 
-	return price - (total_taxes + total_discount) / qty
+	return flt(price - (total_taxes + total_discount) / qty, RATE_PRECISION)
 
 
 def _get_total_discount(line_item) -> float:

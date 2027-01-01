@@ -63,3 +63,7 @@ ITEM_SELLING_RATE_FIELD = "shopify_selling_rate"
 
 # ERPNext already defines the default UOMs from Shopify but names are different
 WEIGHT_TO_ERPNEXT_UOM_MAP = {"kg": "Kg", "g": "Gram", "oz": "Ounce", "lb": "Pound"}
+
+# Decimals of the rate on order, invoice and delivery note lines: all the database column holds.
+# See order._get_item_price.
+RATE_PRECISION = 9

@@ -37,6 +37,7 @@ from ecommerce_integrations.shopify.constants import (
 	ORDER_PAYMENT_GATEWAY_FIELD,
 	ORDER_PLACED_AT_FIELD,
 	ORDER_STATUS_FIELD,
+	RATE_PRECISION,
 	SUPPLIER_ID_FIELD,
 )
 from ecommerce_integrations.shopify.oauth import validate_oauth_credentials
@@ -544,3 +545,13 @@ def setup_custom_fields():
 	make_property_setter(
 		"Sales Order Item", "delivery_date", "in_list_view", 0, "Check", validate_fields_for_doctype=False
 	)
+	keep_rate_decimals()
+
+
+def keep_rate_decimals():
+	"""Rounded to the cent, a unit price times the quantity misses the line the customer paid
+	(order._get_item_price). Invoice and delivery note copy the order's rate and round it again."""
+	for doctype in ("Sales Order Item", "Sales Invoice Item", "Delivery Note Item"):
+		make_property_setter(
+			doctype, "rate", "precision", RATE_PRECISION, "Select", validate_fields_for_doctype=False
+		)
